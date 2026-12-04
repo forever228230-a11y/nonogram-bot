@@ -5,17 +5,24 @@
 //   a forward/backward DP over reachable states decides per cell whether
 //   some consistent placement fills it and whether some leaves it empty.
 //   Forced cells propagate through crossing lines.
+// - Probing: before search, every unknown cell is tried both ways. A value
+//   whose propagation contradicts is refuted; cells determined the same
+//   way by both trials are forced. Rounds repeat until nothing is forced.
 // - Search: at each node, a counting DP gives the number of placements
 //   still consistent for the most constrained lines, and per cell how
-//   those placements split between filled and empty. The search probes
-//   cells whose split is heavily skewed (the minority value is likely
-//   refutable), branches over a line's placements when only a few remain,
-//   and otherwise branches on the most balanced cell of the tightest
-//   line, trying the majority value first.
-// - Restarts with deterministic pseudo-random tie-breaking (seeded from
-//   the puzzle) escape unlucky subtrees. Budgets count nodes, never wall
-//   time, so two executions write identical bytes; a wall guard is only
-//   a last resort against the 60 s harness wall.
+//   those placements split between filled and empty. All cells of the
+//   tightest line are trialled both ways (refutations and common
+//   consequences force cells without branching); otherwise the search
+//   branches over a line's placements when only a few remain (again
+//   forcing the intersection of the surviving branches first), or on
+//   the trialled cell whose two sides determine the most cells.
+// - Deterministic budgets: probing and search effort are capped in
+//   line-solves (stats.lines), never wall time, so two executions write
+//   identical bytes; a wall guard is only a last resort against the
+//   60 s harness wall. Budgets are sized by puzzle area: small and
+//   medium puzzles get enough to probe and search to a solution, while
+//   60+ puzzles get a strict small budget so an unsolved large puzzle
+//   still writes a well-formed grid without endangering the set.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -446,21 +453,36 @@ interface Frame {
   next: number;
 }
 
-function dfsRun(p: Puzzle, root: Int8Array, nodeLimit: number, rng: () => number, stats: Stats): Int8Array | null {
+
+function intersectionAssigns(current: Int8Array, grids: Int8Array[]): [number, number][] {
+  const out: [number, number][] = [];
+  if (grids.length === 0) return out;
+  for (let i = 0; i < current.length; i++) {
+    if (current[i] !== UNKNOWN) continue;
+    const v = grids[0]![i]!;
+    if (v === UNKNOWN) continue;
+    let all = true;
+    for (let k = 1; k < grids.length; k++) if (grids[k]![i] !== v) { all = false; break; }
+    if (all) out.push([i, v]);
+  }
+  return out;
+}
+
+function dfsRun(p: Puzzle, root: Int8Array, lineLimit: number, rng: () => number, stats: Stats): Int8Array | null {
   const stack: Frame[] = [];
   let current = root;
+  const startLines = stats.lines;
   let nodes = 0;
   for (;;) {
-    if (nodes >= nodeLimit || wallOut()) return null;
+    if (stats.lines - startLines >= lineLimit || wallOut()) return null;
     nodes++;
-    // Candidate lines by unknown count, then placement counts for the best few.
-    interface LC { li: number; unknowns: number; total: number }
-    const byUnk: LC[] = [];
+    interface LC { li: number; unknowns: number; total: number; sf: Float64Array; se: Float64Array }
+    const byUnk: { li: number; unknowns: number }[] = [];
     for (let li = 0; li < p.lines.length; li++) {
       const line = p.lines[li]!;
       let unk = 0;
       for (let i = 0; i < line.cells.length; i++) if (current[line.cells[i]!] === UNKNOWN) unk++;
-      if (unk > 0) byUnk.push({ li, unknowns: unk, total: 0 });
+      if (unk > 0) byUnk.push({ li, unknowns: unk });
     }
     let forced: Int8Array | null = null;
     let branches: Int8Array[] | null = null;
@@ -468,26 +490,18 @@ function dfsRun(p: Puzzle, root: Int8Array, nodeLimit: number, rng: () => number
     if (!dead) {
       byUnk.sort((a, b) => a.unknowns - b.unknowns || p.lines[a.li]!.slack - p.lines[b.li]!.slack || a.li - b.li);
       const scored: LC[] = [];
-      for (const c of byUnk.slice(0, 8)) {
-        const total = placementCounts(p.lines[c.li]!, current);
-        if (total === 0) {
-          dead = true;
-          break;
-        }
-        scored.push({ li: c.li, unknowns: c.unknowns, total });
+      for (const c of byUnk.slice(0, 6)) {
+        const line = p.lines[c.li]!;
+        const total = placementCounts(line, current);
+        if (total === 0) { dead = true; break; }
+        scored.push({ li: c.li, unknowns: c.unknowns, total, sf: splitF.slice(0, line.cells.length), se: splitE.slice(0, line.cells.length) });
       }
       if (!dead) {
         scored.sort((a, b) => a.total - b.total || a.unknowns - b.unknowns || a.li - b.li);
-        // Restart jitter: sometimes take the 2nd or 3rd tightest line.
-        let pick = 0;
-        const r = rng();
-        if (scored.length > 2 && r < 0.15) pick = 1;
-        else if (scored.length > 3 && r < 0.2) pick = 2;
-        const best = scored[pick]!;
+        const best = scored[0]!;
         const line = p.lines[best.li]!;
-        placementCounts(line, current);
-        if (best.total <= 64) {
-          const placements = enumeratePlacements(line, current, 64);
+        if (best.total <= 24) {
+          const placements = enumeratePlacements(line, current, 24);
           if (placements.length === 0) dead = true;
           else {
             const alive: { g: Int8Array; d: number }[] = [];
@@ -504,66 +518,77 @@ function dfsRun(p: Puzzle, root: Int8Array, nodeLimit: number, rng: () => number
             if (alive.length === 0) dead = true;
             else if (alive.length === 1) forced = alive[0]!.g;
             else {
-              alive.sort((a, b) => b.d - a.d);
-              branches = alive.map((a) => a.g);
+              const common = intersectionAssigns(current, alive.map((a) => a.g));
+              if (common.length > 0) {
+                const res = applyAndPropagate(p, current, common, stats);
+                if (res.status === 'solved') return res.grid;
+                if (res.status === 'contradiction') dead = true;
+                else forced = res.grid;
+              } else {
+                alive.sort((a, b) => b.d - a.d);
+                branches = alive.map((a) => a.g);
+              }
             }
           }
         } else {
-          interface Cand { gi: number; cf: number; ce: number }
-          const cands: Cand[] = [];
-          for (let i = 0; i < line.cells.length; i++) {
-            const gi = line.cells[i]!;
-            if (current[gi] !== UNKNOWN) continue;
-            const cf = splitF[i]!;
-            const ce = splitE[i]!;
-            if (cf === 0 || ce === 0) continue;
-            cands.push({ gi, cf, ce });
+          // Candidate cells from the 3 tightest lines: balanced + skewed.
+          interface Cand { gi: number; cf: number; ce: number; total: number }
+          const candMap = new Map<number, Cand>();
+          for (const sc of scored.slice(0, 3)) {
+            const isTightest = sc === scored[0];
+            const ln = p.lines[sc.li]!;
+            const cells: Cand[] = [];
+            for (let i = 0; i < ln.cells.length; i++) {
+              const gi = ln.cells[i]!;
+              if (current[gi] !== UNKNOWN) continue;
+              const cf = sc.sf[i]!;
+              const ce = sc.se[i]!;
+              if (cf === 0 || ce === 0) continue;
+              cells.push({ gi, cf, ce, total: sc.total });
+            }
+            const balanced = isTightest ? cells : [...cells].sort((a, b) => Math.max(a.cf, a.ce) - Math.max(b.cf, b.ce) || a.gi - b.gi).slice(0, 3);
+            const skewed = cells.filter((c) => Math.min(c.cf, c.ce) <= 0.05 * c.total).sort((a, b) => Math.min(a.cf, a.ce) - Math.min(b.cf, b.ce) || a.gi - b.gi).slice(0, 2);
+            for (const c of [...balanced, ...skewed]) if (!candMap.has(c.gi)) candMap.set(c.gi, c);
           }
+          const cands = [...candMap.values()];
           if (cands.length === 0) dead = true;
           else {
-            // Probe skewed cells: minority value first.
-            const skewed = cands
-              .filter((c) => Math.min(c.cf, c.ce) <= 0.03 * best.total)
-              .sort((a, b) => Math.min(a.cf, a.ce) - Math.min(b.cf, b.ce))
-              .slice(0, 4);
-            let probed = false;
-            for (const cand of skewed) {
-              const minority = cand.cf < cand.ce ? FILLED : EMPTY;
-              const majority = minority === FILLED ? EMPTY : FILLED;
-              const rm = applyAndPropagate(p, current, [[cand.gi, minority]], stats);
-              if (rm.status === 'solved') return rm.grid;
-              if (rm.status === 'contradiction') {
-                const rj = applyAndPropagate(p, current, [[cand.gi, majority]], stats);
-                if (rj.status === 'solved') return rj.grid;
-                if (rj.status === 'contradiction') dead = true;
-                else forced = rj.grid;
-                probed = true;
-                break;
-              }
+            interface Trial { cand: Cand; pf: Int8Array; pe: Int8Array; df: number; de: number; common: [number, number][] }
+            const trials: Trial[] = [];
+            let refutedForced: Int8Array | null = null;
+            for (const cand of cands) {
+              const rf = applyAndPropagate(p, current, [[cand.gi, FILLED]], stats);
+              if (rf.status === 'solved') return rf.grid;
+              const re = applyAndPropagate(p, current, [[cand.gi, EMPTY]], stats);
+              if (re.status === 'solved') return re.grid;
+              if (rf.status === 'contradiction' && re.status === 'contradiction') { dead = true; break; }
+              if (rf.status === 'contradiction') { refutedForced = re.grid; break; }
+              if (re.status === 'contradiction') { refutedForced = rf.grid; break; }
+              const common = intersectionAssigns(current, [rf.grid!, re.grid!]);
+              trials.push({ cand, pf: rf.grid!, pe: re.grid!, df: rf.determined, de: re.determined, common });
             }
-            if (!probed && !dead && forced === null) {
-              cands.sort((a, b) => Math.max(a.cf, a.ce) - Math.max(b.cf, b.ce) || a.gi - b.gi);
-              const cand = cands[0]!;
-              const pf = applyAndPropagate(p, current, [[cand.gi, FILLED]], stats);
-              if (pf.status === 'solved') return pf.grid;
-              const pe = applyAndPropagate(p, current, [[cand.gi, EMPTY]], stats);
-              if (pe.status === 'solved') return pe.grid;
-              if (pf.status === 'contradiction' && pe.status === 'contradiction') dead = true;
-              else if (pf.status === 'contradiction') forced = pe.grid;
-              else if (pe.status === 'contradiction') forced = pf.grid;
-              else {
-                branches = cand.cf >= cand.ce ? [pf.grid!, pe.grid!] : [pe.grid!, pf.grid!];
-                if (rng() < 0.2) branches.reverse();
+            if (refutedForced !== null) forced = refutedForced;
+            else if (!dead && trials.length > 0) {
+              trials.sort((a, b) => b.common.length - a.common.length || Math.min(b.df, b.de) - Math.min(a.df, a.de) || (b.df + b.de) - (a.df + a.de) || a.cand.gi - b.cand.gi);
+              const top = trials[0]!;
+              if (top.common.length > 0) {
+                const res = applyAndPropagate(p, current, top.common, stats);
+                if (res.status === 'solved') return res.grid;
+                if (res.status === 'contradiction') dead = true;
+                else forced = res.grid;
+              } else {
+                let pick = top;
+                if (trials.length > 1 && rng() < 0.15) pick = trials[1]!;
+                branches = pick.cand.cf >= pick.cand.ce ? [pick.pf, pick.pe] : [pick.pe, pick.pf];
+                if (pick.df !== pick.de) branches = pick.df > pick.de ? [pick.pf, pick.pe] : [pick.pe, pick.pf];
+                if (rng() < 0.1) branches.reverse();
               }
             }
           }
         }
       }
     }
-    if (forced !== null) {
-      current = forced;
-      continue;
-    }
+    if (forced !== null) { current = forced; continue; }
     if (branches !== null && branches.length > 0) {
       stack.push({ branches, next: 1 });
       current = branches[0]!;
@@ -572,10 +597,7 @@ function dfsRun(p: Puzzle, root: Int8Array, nodeLimit: number, rng: () => number
     let resumed = false;
     while (stack.length > 0) {
       const frame = stack[stack.length - 1]!;
-      if (frame.next >= frame.branches.length) {
-        stack.pop();
-        continue;
-      }
+      if (frame.next >= frame.branches.length) { stack.pop(); continue; }
       current = frame.branches[frame.next++]!;
       resumed = true;
       break;
@@ -584,6 +606,50 @@ function dfsRun(p: Puzzle, root: Int8Array, nodeLimit: number, rng: () => number
   }
 }
 
+
+
+function probeRound(p: Puzzle, grid: Int8Array, stats: Stats, lineBudget: number): { status: string; grid: Int8Array } {
+  let current = grid;
+  const startLines = stats.lines;
+  for (let round = 0; round < 100; round++) {
+    const forced = new Map<number, number>();
+    let contradiction = false;
+    let budgetOut = false;
+    for (let gi = 0; gi < current.length && !contradiction; gi++) {
+      if (current[gi] !== UNKNOWN) continue;
+      if (forced.has(gi)) continue;
+      if (stats.lines - startLines >= lineBudget) { budgetOut = true; break; }
+      const rf = applyAndPropagate(p, current, [[gi, FILLED]], stats);
+      if (rf.status === 'solved') return { status: 'solved', grid: rf.grid! };
+      const re = applyAndPropagate(p, current, [[gi, EMPTY]], stats);
+      if (re.status === 'solved') return { status: 'solved', grid: re.grid! };
+      const addForced = (ci: number, v: number): boolean => {
+        const prev = forced.get(ci);
+        if (prev !== undefined && prev !== v) return false;
+        forced.set(ci, v);
+        return true;
+      };
+      if (rf.status === 'contradiction' && re.status === 'contradiction') contradiction = true;
+      else if (rf.status === 'contradiction') { if (!addForced(gi, EMPTY)) contradiction = true; }
+      else if (re.status === 'contradiction') { if (!addForced(gi, FILLED)) contradiction = true; }
+      else {
+        const common = intersectionAssigns(current, [rf.grid!, re.grid!]);
+        for (const [ci, v] of common) if (!addForced(ci, v)) { contradiction = true; break; }
+      }
+    }
+    if (contradiction) return { status: 'contradiction', grid: current };
+    if (forced.size === 0) return { status: 'stuck', grid: current };
+    const assigns: [number, number][] = [...forced.entries()];
+    const res = applyAndPropagate(p, current, assigns, stats);
+    if (res.status === 'solved') return { status: 'solved', grid: res.grid! };
+    if (res.status === 'contradiction') return { status: 'contradiction', grid: current };
+    current = res.grid!;
+    if (budgetOut) return { status: 'stuck', grid: current };
+  }
+  return { status: 'stuck', grid: current };
+}
+
+
 function solvePuzzle(p: Puzzle): Int8Array {
   const stats: Stats = { lines: 0, changed: 0 };
   const root = new Int8Array(p.width * p.height);
@@ -591,20 +657,24 @@ function solvePuzzle(p: Puzzle): Int8Array {
   if (status === 'solved') return root;
   if (status === 'contradiction') return root;
   const area = p.width * p.height;
-  const totalBudget = area <= 900 ? 4000 : area <= 2500 ? 10000 : 22000;
+  const probeBudget = area <= 900 ? 120000 : area <= 2500 ? 450000 : 15000;
+  const pr = probeRound(p, root, stats, probeBudget);
+  if (pr.status === 'solved') return pr.grid;
+  if (pr.status === 'contradiction') return root;
+  const probed = pr.grid;
+  const searchBudget = area <= 900 ? 120000 : area <= 2500 ? 350000 : 12000;
   const seed = puzzleSeed(p);
-  const luby = [1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, 16];
+  const fracs = [0.4, 0.6];
   let spent = 0;
-  let restart = 0;
-  while (spent < totalBudget && !wallOut()) {
-    const limit = Math.min(totalBudget - spent, 150 * luby[restart % luby.length]! * (1 + Math.floor(restart / luby.length)));
+  for (let restart = 0; restart < fracs.length && spent < searchBudget && !wallOut(); restart++) {
+    const limit = Math.floor(searchBudget * fracs[restart]!);
+    const before = stats.lines;
     const rng = makeRng(seed + restart * 2654435761);
-    const solved = dfsRun(p, root.slice(), limit, rng, stats);
+    const solved = dfsRun(p, probed.slice(), limit, rng, stats);
     if (solved) return solved;
-    spent += limit;
-    restart++;
+    spent += stats.lines - before;
   }
-  return root;
+  return probed;
 }
 
 function gridText(p: Puzzle, grid: Int8Array): string {
